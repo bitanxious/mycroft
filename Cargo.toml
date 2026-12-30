@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "mycroft",
-    "mixing",
-    "still",
-    "simd",
+    "src/mycroft",
+    "src/mixing",
+    "src/still",
+    "src/simd",
 ]
-exclude = ["rav1d"]
+exclude = ["src/rav1d"]
 
 [workspace.package]
 version = "0.1.0"

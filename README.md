@@ -44,11 +44,11 @@ Lossless JPEG recompression (`photo-1` and SIMD/parallel-strip `photo-2`), recor
 
 | Crate | Path | Role |
 | --- | --- | --- |
-| `mycroft` | `mycroft` | Top-level library exposing `Still`, `StillCodec`, `Photo`, `Photo2`, `Codecs`, and registration helpers |
-| `mycroft-simd` | `simd` | Audited NEON, AVX2, and scalar SIMD kernels for `photo-1` and `photo-2` |
-| `mixing` | `mixing` | Neural probability mixer and model tables used by `still-1` and `rav1d` |
-| `still` | `still` | Safe wrapper over `libaom-sys` AV1 still encoding |
-| `rav1d` | `rav1d` | Patched `rav1d` AV1 decoder (excluded sibling crate; patches in `patches/`) |
+| `mycroft` | `src/mycroft` | Top-level library exposing `Still`, `StillCodec`, `Photo`, `Photo2`, `Codecs`, and registration helpers |
+| `mycroft-simd` | `src/simd` | Audited NEON, AVX2, and scalar SIMD kernels for `photo-1` and `photo-2` |
+| `mixing` | `src/mixing` | Neural probability mixer and model tables used by `still-1` and `rav1d` |
+| `still` | `src/still` | Safe wrapper over `libaom-sys` AV1 still encoding |
+| `rav1d` | `src/rav1d` | Patched `rav1d` AV1 decoder (excluded sibling crate; patches in `src/patches/`) |
 
 ## Build and Test
 

@@ -28,7 +28,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Verify safe crates contain no unsafe code
         run: |
-          if grep -rnE '\bunsafe\b' mycroft/src mixing/src; then
+          if grep -rnE '\bunsafe\b' src/mycroft/src src/mixing/src; then
             echo "Unexpected unsafe block found outside audited SIMD/FFI/decoder crates"
             exit 1
           fi

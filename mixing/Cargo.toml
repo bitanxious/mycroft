@@ -1,0 +1,10 @@
+[package]
+name = "mixing"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = "2"

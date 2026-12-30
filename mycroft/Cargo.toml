@@ -1,0 +1,24 @@
+[package]
+name = "mycroft"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+crc32c = "0.6"
+mycroft-simd = { path = "../simd" }
+mixing = { path = "../mixing" }
+parking_lot = "0.12"
+png = "0.18"
+rav1d = { path = "../rav1d" }
+still = { path = "../still" }
+thiserror = "2"
+zstd = "0.13"
+zune-jpeg = { version = "0.5", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"

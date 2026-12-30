@@ -1,0 +1,777 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -18,7 +18,6 @@
+     "Rav1d Developers",
+     "Prossimo",
+ ]
+-build = "build.rs"
+ exclude = [
+     "*.c",
+     "*.h",
+@@ -46,22 +45,17 @@
+ bitdepth_16 = []
+ bitdepth_8 = []
+ default = [
+-    "asm",
+-    "asm_arm64_dotprod",
+-    "asm_arm64_i8mm",
+-    "asm_arm64_sve2",
+     "bitdepth_8",
+     "bitdepth_16",
+ ]
+ 
+ [lib]
+ name = "rav1d"
+-crate-type = [
+-    "staticlib",
+-    "rlib",
+-]
+ path = "lib.rs"
+ 
++[dependencies.mixing]
++path = "../mixing"
++
+ [dependencies.assert_matches]
+ version = "1.5.0"
+ 
+@@ -97,31 +91,3 @@
+ [dependencies.zerocopy]
+ version = "0.7.32"
+ features = ["derive"]
+-
+-[build-dependencies.cc]
+-version = "1.0.79"
+-
+-[build-dependencies.nasm-rs]
+-version = "0.3"
+-features = ["parallel"]
+-
+-[profile.checked-release]
+-opt-level = 2
+-codegen-units = 16
+-inherits = "dev"
+-
+-[profile.dev]
+-panic = "abort"
+-
+-[profile.opt-dev]
+-opt-level = 1
+-inherits = "dev"
+-
+-[profile.release]
+-lto = "fat"
+-codegen-units = 1
+-panic = "abort"
+-
+-[profile.release-with-debug]
+-debug = "line-tables-only"
+-inherits = "release"
+--- a/lib.rs
++++ b/lib.rs
+@@ -5,9 +5,7 @@
+     feature(stdarch_riscv_feature_detection)
+ )]
+ #![deny(unsafe_op_in_unsafe_fn)]
+-#![allow(clippy::all)]
+-#![deny(clippy::undocumented_unsafe_blocks)]
+-#![deny(clippy::missing_safety_doc)]
++#![allow(warnings, clippy::all)]
+ 
+ #[cfg(not(any(feature = "bitdepth_8", feature = "bitdepth_16")))]
+ compile_error!("No bitdepths enabled. Enable one or more of the following features: `bitdepth_8`, `bitdepth_16`");
+@@ -72,6 +70,7 @@
+     mod lf_apply;
+     mod lf_mask;
+     pub mod lib;
++    pub mod packed;
+     pub(crate) mod log;
+     mod loopfilter;
+     mod looprestoration;
+--- a/src/decode.rs
++++ b/src/decode.rs
+@@ -3899,7 +3899,9 @@
+     ts.last_qidx = frame_hdr.quant.yac.into();
+     ts.last_delta_lf = Default::default();
+ 
++    let coder = super::packed::begin(c, data.len());
+     ts_c.msac = MsacContext::new(data, frame_hdr.disable_cdf_update != 0, &c.dsp.msac);
++    ts_c.msac.coder = coder;
+ 
+     ts.tiling.row = tile_row as i32;
+     ts.tiling.col = tile_col as i32;
+@@ -4317,6 +4319,12 @@
+         start_uv..start_uv + len_uv,
+         &t.l.tx_lpf_uv.index(lpf_uv_start..lpf_uv_start + len_uv),
+     );
++
++    if (t.b.y >> f.sb_shift) + 1
++        >= f.frame_hdr().tiling.row_start_sb[tile_row as usize + 1].into()
++    {
++        *c.coder.lock() = ts.context.try_lock().unwrap().msac.coder.take();
++    }
+ 
+     // error out on symbol decoder overread
+     if ts.context.try_lock().unwrap().msac.cnt <= -15 {
+--- a/src/internal.rs
++++ b/src/internal.rs
+@@ -434,6 +434,8 @@
+     pub(crate) logger: Option<Rav1dLogger>,
+ 
+     pub(crate) picture_pool: Arc<MemPool<u8>>,
++
++    pub(crate) coder: Mutex<Option<Box<mixing::Coder>>>,
+ }
+ 
+ // TODO(SJC): Remove when Rav1dContext is thread-safe
+@@ -887,6 +889,9 @@
+     pub cdf: CdfContext,
+     pub msac: MsacContext,
+ }
++
++const _: () = assert!(mem::offset_of!(Rav1dTileStateContext, cdf) == 0);
++const _: () = assert!(mem::offset_of!(Rav1dTileStateContext, msac) == 13_568);
+ 
+ #[derive(Default)]
+ #[repr(C, align(32))]
+--- a/src/msac.rs
++++ b/src/msac.rs
+@@ -6,6 +6,7 @@
+ use crate::src::c_arc::CArc;
+ use crate::src::cpu::CpuFlags;
+ use cfg_if::cfg_if;
++use mixing::Coder;
+ use std::ffi::c_int;
+ use std::ffi::c_uint;
+ use std::mem;
+@@ -233,6 +234,7 @@
+ pub struct MsacContext {
+     asm: MsacAsmContext,
+     data: Option<CArc<[u8]>>,
++    pub coder: Option<Box<Coder>>,
+ }
+ 
+ impl Deref for MsacContext {
+@@ -270,6 +272,120 @@
+     }
+ }
+ 
++impl MsacContext {
++    #[inline]
++    pub fn with_coder(&mut self, act: impl FnOnce(&mut Coder)) {
++        if let Some(coder) = &mut self.coder {
++            act(coder);
++        }
++    }
++}
++
++fn packed<T: Copy>(
++    s: &mut MsacContext,
++    decode: impl FnOnce(&mut MsacContext) -> T,
++    code: impl FnOnce(&mut Coder, Option<T>) -> T,
++) -> (T, bool) {
++    let mut coder = s.coder.take().unwrap();
++    let encoding = coder.is_encoding();
++    let value = encoding.then(|| decode(s));
++    let got = code(&mut coder, value);
++    s.coder = Some(coder);
++    (got, encoding)
++}
++
++fn cdf_slot(s: &MsacContext, cdf: &[u16]) -> usize {
++    (ptr::from_ref(s).addr() - cdf.as_ptr().addr()) / 2
++}
++
++#[cold]
++fn packed_symbol(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
++    let slot = cdf_slot(s, cdf);
++    let mut before = [0; 17];
++    before[..=n_symbols as usize].copy_from_slice(&cdf[..=n_symbols as usize]);
++    let (got, encoding) = packed(
++        s,
++        |s| rav1d_msac_decode_symbol_adapt_rust(s, cdf, n_symbols),
++        |coder, value| coder.symbol(value, &before, n_symbols, slot),
++    );
++    if !encoding {
++        adapt(cdf, n_symbols, got);
++    }
++    got
++}
++
++fn adapt(cdf: &mut [u16], n_symbols: u8, val: u8) {
++    let (probabilities, count) = cdf.split_at_mut(n_symbols as usize);
++    let rate = 4 + (count[0] >> 4) + (n_symbols > 2) as u16;
++    let (below, above) = probabilities.split_at_mut(val as usize);
++    for cdf in below {
++        *cdf += (1 << 15) - *cdf >> rate;
++    }
++    for cdf in above {
++        *cdf -= *cdf >> rate;
++    }
++    count[0] += (count[0] < 32) as u16;
++}
++
++#[cold]
++fn packed_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
++    let slot = cdf_slot(s, cdf);
++    let before = *cdf;
++    let (got, encoding) = packed(
++        s,
++        |s| rav1d_msac_decode_bool_adapt_rust(s, cdf) as u8,
++        |coder, value| coder.mode(value, &before, 1, slot),
++    );
++    if !encoding {
++        adapt(cdf, 1, got);
++    }
++    got != 0
++}
++
++#[cold]
++fn packed_bool_equi(s: &mut MsacContext) -> bool {
++    packed(s, rav1d_msac_decode_bool_equi_rust, Coder::even_bit).0
++}
++
++#[cold]
++fn packed_bool(s: &mut MsacContext, f: c_uint) -> bool {
++    packed(
++        s,
++        |s| rav1d_msac_decode_bool_rust(s, f),
++        |coder, value| coder.biased_bit(value, f * 2),
++    )
++    .0
++}
++
++pub fn rav1d_msac_decode_sign(
++    s: &mut MsacContext,
++    cdf: Option<&mut [u16; 2]>,
++    position: usize,
++) -> bool {
++    match (cdf, s.coder.is_some()) {
++        (Some(cdf), false) => rav1d_msac_decode_bool_adapt(s, cdf),
++        (None, false) => rav1d_msac_decode_bool_equi(s),
++        (Some(cdf), true) => {
++            let base = cdf[0] as u32 * 2;
++            let (sign, encoding) = packed(
++                s,
++                |s| rav1d_msac_decode_bool_adapt_rust(s, cdf),
++                |coder, value| coder.sign(value, position, base),
++            );
++            if !encoding {
++                adapt(cdf, 1, sign as u8);
++            }
++            sign
++        }
++        (None, true) => {
++            packed(s, rav1d_msac_decode_bool_equi_rust, |coder, value| {
++                coder.sign(value, position, 1 << 15)
++            })
++            .0
++        }
++    }
++}
++
+ /// Return value uses `n` bits.
+ #[inline]
+ pub fn rav1d_msac_decode_bools(s: &mut MsacContext, n: u8) -> c_uint {
+@@ -516,6 +632,7 @@
+         let mut s = Self {
+             asm,
+             data: Some(data),
++            coder: None,
+         };
+         let _ = dsp.symbol_adapt16; // Silence unused warnings.
+         ctx_refill(&mut s);
+@@ -528,6 +645,9 @@
+ /// `n_symbols` is in the range `0..4`.
+ #[inline(always)]
+ pub fn rav1d_msac_decode_symbol_adapt4(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
++    if s.coder.is_some() {
++        return packed_symbol(s, cdf, n_symbols);
++    }
+     debug_assert!(n_symbols < 4);
+     let ret;
+     cfg_if! {
+@@ -554,6 +674,9 @@
+ /// `n_symbols` is in the range `0..8`.
+ #[inline(always)]
+ pub fn rav1d_msac_decode_symbol_adapt8(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
++    if s.coder.is_some() {
++        return packed_symbol(s, cdf, n_symbols);
++    }
+     debug_assert!(n_symbols < 8);
+     let ret;
+     cfg_if! {
+@@ -580,6 +703,9 @@
+ /// `n_symbols` is in the range `0..16`.
+ #[inline(always)]
+ pub fn rav1d_msac_decode_symbol_adapt16(s: &mut MsacContext, cdf: &mut [u16], n_symbols: u8) -> u8 {
++    if s.coder.is_some() {
++        return packed_symbol(s, cdf, n_symbols);
++    }
+     debug_assert!(n_symbols < 16);
+     let ret;
+     cfg_if! {
+@@ -607,6 +733,9 @@
+ }
+ 
+ pub fn rav1d_msac_decode_bool_adapt(s: &mut MsacContext, cdf: &mut [u16; 2]) -> bool {
++    if s.coder.is_some() {
++        return packed_bool_adapt(s, cdf);
++    }
+     cfg_if! {
+         if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
+             // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_adapt_rust`].
+@@ -625,6 +754,9 @@
+ }
+ 
+ pub fn rav1d_msac_decode_bool_equi(s: &mut MsacContext) -> bool {
++    if s.coder.is_some() {
++        return packed_bool_equi(s);
++    }
+     cfg_if! {
+         if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
+             // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_equi_rust`].
+@@ -643,6 +775,9 @@
+ }
+ 
+ pub fn rav1d_msac_decode_bool(s: &mut MsacContext, f: c_uint) -> bool {
++    if s.coder.is_some() {
++        return packed_bool(s, f);
++    }
+     cfg_if! {
+         if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
+             // SAFETY: `checkasm` has verified that it is equivalent to [`dav1d_msac_decode_bool_rust`].
+@@ -663,6 +798,9 @@
+ /// Return value is in the range `0..16`.
+ #[inline(always)]
+ pub fn rav1d_msac_decode_hi_tok(s: &mut MsacContext, cdf: &mut [u16; 4]) -> u8 {
++    if s.coder.is_some() {
++        return rav1d_msac_decode_hi_tok_rust(s, cdf);
++    }
+     let ret;
+     cfg_if! {
+         if #[cfg(all(feature = "asm", target_feature = "sse2"))] {
+--- a/src/packed.rs
++++ b/src/packed.rs
+@@ -0,0 +1,159 @@
++use crate::include::common::bitdepth::BitDepth;
++use crate::include::common::bitdepth::BitDepth16;
++use crate::include::common::bitdepth::BitDepth8;
++use crate::include::dav1d::dav1d::Rav1dSettings;
++use crate::include::dav1d::data::Rav1dData;
++use crate::include::dav1d::headers::Rav1dPixelLayout;
++use crate::include::dav1d::picture::Rav1dPicture;
++use crate::include::dav1d::picture::Rav1dPictureDataComponent;
++use crate::include::dav1d::picture::Rav1dPictureDataComponentOffset;
++use crate::src::c_arc::CArc;
++use crate::src::c_box::CBox;
++use crate::src::internal::Rav1dContext;
++use crate::src::internal::Rav1dFrameData;
++use crate::src::internal::Rav1dTaskContext;
++use crate::src::internal::Rav1dTileState;
++use crate::src::internal::Rav1dTileStateContext;
++use crate::src::internal::TileStateRef;
++use crate::src::levels::Av1Block;
++use crate::src::lib::rav1d_get_picture;
++use crate::src::lib::rav1d_open;
++use crate::src::lib::rav1d_send_data;
++use crate::src::strided::Strided as _;
++use crate::src::tables::TxfmInfo;
++use mixing::Coder;
++use mixing::Edges;
++
++const MOST_PIXELS: u32 = 4_096 * 4_096;
++
++pub struct Picture {
++    pub width: usize,
++    pub height: usize,
++    pub bits: u8,
++    pub halved: (bool, bool),
++    pub planes: [Vec<u16>; 3],
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct DecodeError;
++
++pub fn decode(
++    obus: &[u8],
++    coder: Option<Coder>,
++) -> Result<(Picture, Option<Coder>), DecodeError> {
++    let settings = Rav1dSettings {
++        n_threads: 1,
++        max_frame_delay: 1,
++        frame_size_limit: MOST_PIXELS,
++        logger: None,
++        ..Default::default()
++    };
++    let context = rav1d_open(&settings).map_err(|_| DecodeError)?;
++    *context.coder.lock() = coder.map(Box::new);
++    let bytes = CArc::wrap(CBox::from_box(obus.into())).map_err(|_| DecodeError)?;
++    rav1d_send_data(&context, &mut Rav1dData::from(bytes)).map_err(|_| DecodeError)?;
++    let mut picture = Rav1dPicture::default();
++    rav1d_get_picture(&context, &mut picture).map_err(|_| DecodeError)?;
++    let coder = context.coder.lock().take().map(|coder| *coder);
++    Ok((copy_out(&picture)?, coder))
++}
++
++fn copy_out(picture: &Rav1dPicture) -> Result<Picture, DecodeError> {
++    let header = picture.frame_hdr.as_ref().ok_or(DecodeError)?;
++    let data = picture.data.as_ref().ok_or(DecodeError)?;
++    if header.tiling.cols != 1 || header.tiling.rows != 1 {
++        return Err(DecodeError);
++    }
++    let (width, height) = (picture.p.w as usize, picture.p.h as usize);
++    let halved = halved(picture.p.layout);
++    let across = width.div_ceil(1 + usize::from(halved.0));
++    let down = height.div_ceil(1 + usize::from(halved.1));
++    let copy = |plane: usize, width, height| match picture.p.bpc {
++        8 => copy_plane::<BitDepth8>(&data.data[plane], width, height),
++        _ => copy_plane::<BitDepth16>(&data.data[plane], width, height),
++    };
++    let colour = |plane| match picture.p.layout {
++        Rav1dPixelLayout::I400 => Vec::new(),
++        _ => copy(plane, across, down),
++    };
++    Ok(Picture {
++        width,
++        height,
++        bits: picture.p.bpc,
++        halved,
++        planes: [copy(0, width, height), colour(1), colour(2)],
++    })
++}
++
++fn copy_plane<BD: BitDepth>(
++    plane: &Rav1dPictureDataComponent,
++    width: usize,
++    height: usize,
++) -> Vec<u16> {
++    let start = plane.with_offset::<BD>();
++    let stride = start.pixel_stride::<BD>();
++    let mut out = Vec::with_capacity(width * height);
++    for row in 0..height {
++        let line = start + row as isize * stride;
++        out.extend(line.slice::<BD>(width).iter().map(|&pixel| {
++            let pixel: i32 = pixel.into();
++            pixel as u16
++        }));
++    }
++    out
++}
++
++pub(crate) fn begin(context: &Rav1dContext, length: usize) -> Option<Box<Coder>> {
++    let mut coder = context.coder.lock().take()?;
++    coder.begin_tile(length);
++    Some(coder)
++}
++
++pub(crate) fn halved(layout: Rav1dPixelLayout) -> (bool, bool) {
++    (
++        layout != Rav1dPixelLayout::I444,
++        layout == Rav1dPixelLayout::I420,
++    )
++}
++
++pub(crate) fn dequantizer(
++    f: &Rav1dFrameData,
++    ts: &Rav1dTileState,
++    b: &Av1Block,
++    plane: usize,
++) -> u16 {
++    let table = match ts.dq.get() {
++        TileStateRef::Frame => &f.dq,
++        TileStateRef::Local => &ts.dqmem,
++    };
++    table[b.seg_id.get()][plane][1].get()
++}
++
++pub(crate) fn observe<BD: BitDepth>(
++    f: &Rav1dFrameData,
++    t: &Rav1dTaskContext,
++    b: &Av1Block,
++    ts_c: Option<&mut Rav1dTileStateContext>,
++    plane: usize,
++    size: &TxfmInfo,
++    destination: Rav1dPictureDataComponentOffset,
++) {
++    let Some(coder) = ts_c.and_then(|ts_c| ts_c.msac.coder.as_mut()) else {
++        return;
++    };
++    let (across, down) = match plane {
++        0 => (false, false),
++        _ => halved(f.cur.p.layout),
++    };
++    let stride = destination.pixel_stride::<BD>();
++    let edges = Edges {
++        x: (t.b.x >> i32::from(across)) as usize,
++        y: (t.b.y >> i32::from(down)) as usize,
++        width: usize::from(size.w) * 4,
++        height: usize::from(size.h) * 4,
++        step: dequantizer(f, &f.ts[t.ts], b, plane).into(),
++    };
++    coder.observe(edges, |x, y| {
++        (*(destination + (y * stride + x)).index::<BD>()).into()
++    });
++}
+--- a/src/recon.rs
++++ b/src/recon.rs
+@@ -69,7 +69,9 @@
+ use crate::src::msac::rav1d_msac_decode_bool_equi;
+ use crate::src::msac::rav1d_msac_decode_bools;
+ use crate::src::msac::rav1d_msac_decode_hi_tok;
++use crate::src::msac::rav1d_msac_decode_sign;
+ use crate::src::msac::rav1d_msac_decode_symbol_adapt16;
++use crate::src::packed;
+ use crate::src::msac::rav1d_msac_decode_symbol_adapt4;
+ use crate::src::msac::rav1d_msac_decode_symbol_adapt8;
+ use crate::src::msac::MsacContext;
+@@ -91,6 +93,9 @@
+ use crate::src::with_offset::WithOffset;
+ use assert_matches::debug_assert_matches;
+ use libc::intptr_t;
++use mixing::BlockStart;
++use mixing::Coder;
++use mixing::Stage;
+ use std::array;
+ use std::cmp;
+ use std::ffi::c_int;
+@@ -549,6 +554,30 @@
+         println!("Start: r={}", ts_c.msac.rng);
+     }
+ 
++    let dequantizer = packed::dequantizer(f, ts, b, plane);
++    let depth_shift = match BD::BPC {
++        BPC::BPC8 => 0,
++        BPC::BPC16 => f.cur.p.bpc - 8,
++    };
++    ts_c.msac.with_coder(|coder| {
++        let mode = match &b.ii {
++            Av1BlockIntraInter::Intra(intra) if plane == 0 => intra.y_mode,
++            Av1BlockIntraInter::Intra(intra) => intra.uv_mode,
++            _ => 0,
++        };
++        coder.open(BlockStart {
++            plane,
++            halved: packed::halved(f.cur.p.layout),
++            transform: tx as usize,
++            log_width: t_dim.lw,
++            log_height: t_dim.lh,
++            size_class: t_dim.ctx.into(),
++            mode: mode.into(),
++            step: dequantizer as i32 >> depth_shift,
++        });
++        coder.enter(Stage::Skip);
++    });
++
+     // does this block have any non-zero coefficients
+     let sctx = get_skip_ctx(t_dim, bs, a, l, chroma, f.cur.p.layout);
+     let all_skip = rav1d_msac_decode_bool_adapt(
+@@ -561,7 +590,12 @@
+             t_dim.ctx, sctx, all_skip, ts_c.msac.rng,
+         );
+     }
++    ts_c.msac.with_coder(|coder| coder.enter(Stage::TransformKind));
+     if all_skip {
++        ts_c.msac.with_coder(|coder| {
++            coder.close_empty();
++            coder.enter(Stage::Modes);
++        });
+         *res_ctx = 0x40;
+         *txtp = if lossless { WHT_WHT } else { DCT_DCT };
+         return -1;
+@@ -651,6 +685,11 @@
+         }
+     };
+ 
++    ts_c.msac.with_coder(|coder| {
++        coder.choose_kind(*txtp as usize, dequantizer.into());
++        coder.enter(Stage::EndOfBlock);
++    });
++
+     // find end-of-block (eob)
+     let tx2dszctx =
+         cmp::min(t_dim.lw, TxfmSize::S32x32 as u8) + cmp::min(t_dim.lh, TxfmSize::S32x32 as u8);
+@@ -720,6 +759,11 @@
+         eob_bin as u16
+     };
+ 
++    ts_c.msac.with_coder(|coder| {
++        coder.set_end(eob.into());
++        coder.enter(Stage::Levels);
++    });
++
+     struct Cf<'a, BD: BitDepth>(&'a mut [BD::Coef]);
+ 
+     impl<'a, BD: BitDepth> Cf<'a, BD> {
+@@ -781,15 +825,6 @@
+         let sw = cmp::min(t_dim.w, 8);
+         let sh = cmp::min(t_dim.h, 8);
+ 
+-        // eob
+-        let mut ctx =
+-            1 + (eob > sw as u16 * sh as u16 * 2) as u8 + (eob > sw as u16 * sh as u16 * 4) as u8;
+-        let eob_tok =
+-            rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut eob_cdf[ctx as usize], 2);
+-        let mut tok = eob_tok + 1;
+-        let mut level_tok = tok * 0x41;
+-        let mut mag = 0;
+-
+         let lo_ctx_offsets;
+         let scan;
+         let stride;
+@@ -838,6 +873,24 @@
+             levels[i] = 0;
+         }
+ 
++        ts_c.msac.with_coder(|coder| {
++            let position = match tx_class {
++                TxClass::TwoD => scan[eob as usize].get(),
++                TxClass::H => eob,
++                TxClass::V => (eob & mask as u16) << shift2 | eob >> shift,
++            };
++            coder.aim(position.into(), eob.into(), 1);
++        });
++
++        // eob
++        let mut ctx =
++            1 + (eob > sw as u16 * sh as u16 * 2) as u8 + (eob > sw as u16 * sh as u16 * 4) as u8;
++        let eob_tok =
++            rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut eob_cdf[ctx as usize], 2);
++        let mut tok = eob_tok + 1;
++        let mut level_tok = tok * 0x41;
++        let mut mag = 0;
++
+         let mut rc;
+         let mut x;
+         let mut y;
+@@ -890,6 +943,7 @@
+                 );
+             }
+         }
++        ts_c.msac.with_coder(|coder| coder.store(rc.into(), tok.into()));
+         cf.set(rc, tok.to::<i16>() << 11);
+         levels[x as usize * stride as usize + y as usize] = level_tok as u8;
+         for i in (1..eob).rev() {
+@@ -920,6 +974,7 @@
+             if tx_class == TxClass::TwoD {
+                 y |= x;
+             }
++            ts_c.msac.with_coder(|coder| coder.aim(rc_i.into(), i.into(), 0));
+             tok = rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut lo_cdf[ctx as usize], 3);
+             if dbg {
+                 println!(
+@@ -947,10 +1002,12 @@
+                         ts_c.msac.rng,
+                     );
+                 }
++                ts_c.msac.with_coder(|coder| coder.store(rc_i.into(), tok.into()));
+                 level[0] = (tok + (3 << 6)) as u8;
+                 cf.set(rc_i, ((tok as u16) << 11) | rc);
+                 rc = rc_i;
+             } else {
++                ts_c.msac.with_coder(|coder| coder.store(rc_i.into(), tok.into()));
+                 // `0x1` for `tok`, `0x7ff` as bitmask for `rc`, `0x41` for `level_tok`.
+                 let tok = tok as u32 * 0x17ff41;
+                 level[0] = tok as u8;
+@@ -978,6 +1035,7 @@
+         } else {
+             get_lo_ctx(levels, tx_class, &mut mag, lo_ctx_offsets, 0, 0, stride)
+         };
++        ts_c.msac.with_coder(|coder| coder.aim(0, 0, 0));
+         let mut dc_tok =
+             rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut lo_cdf[ctx as usize], 3) as c_uint;
+         if dbg {
+@@ -1006,6 +1064,7 @@
+             }
+         }
+ 
++        ts_c.msac.with_coder(|coder| coder.store(0, dc_tok as usize));
+         (rc, dc_tok)
+     }
+ 
+@@ -1027,6 +1086,7 @@
+         let hi_cdf = &mut ts_c.cdf.coef.br_tok[cmp::min(t_dim.ctx, 3) as usize][chroma];
+ 
+         // dc-only
++        ts_c.msac.with_coder(|coder| coder.aim(0, 0, 1));
+         let tok_br = rav1d_msac_decode_symbol_adapt4(&mut ts_c.msac, &mut eob_cdf[0], 2) as c_uint;
+         dc_tok = 1 + tok_br;
+         if dbg {
+@@ -1047,6 +1107,7 @@
+                 );
+             }
+         }
++        ts_c.msac.with_coder(|coder| coder.store(0, dc_tok as usize));
+         rc = 0;
+     }
+ 
+@@ -1067,6 +1128,7 @@
+             BPC::BPC8 => 8,
+             BPC::BPC16 => f.cur.p.bpc,
+         })) as i32;
++    ts_c.msac.with_coder(Coder::open_signs);
+     let mut cul_level: c_uint;
+     let dc_sign_level: c_uint;
+ 
+@@ -1086,7 +1148,7 @@
+     } else {
+         dc_sign_ctx = get_dc_sign_ctx(tx, a, l) as c_int;
+         let dc_sign_cdf = &mut ts_c.cdf.coef.dc_sign[chroma][dc_sign_ctx as usize];
+-        dc_sign = rav1d_msac_decode_bool_adapt(&mut ts_c.msac, dc_sign_cdf) as c_int;
++        dc_sign = rav1d_msac_decode_sign(&mut ts_c.msac, Some(dc_sign_cdf), 0) as c_int;
+         if dbg {
+             println!(
+                 "Post-dc_sign[{}][{}][{}]: r={}",
+@@ -1155,7 +1217,7 @@
+         Some(Ac::Qm(qm_tbl)) => {
+             let ac_dq: c_uint = dq_tbl[1].get() as c_uint;
+             loop {
+-                let sign = rav1d_msac_decode_bool_equi(&mut ts_c.msac);
++                let sign = rav1d_msac_decode_sign(&mut ts_c.msac, None, rc.into());
+                 if dbg {
+                     println!("Post-sign[{}={}]: r={}", rc, sign, ts_c.msac.rng);
+                 }
+@@ -1200,7 +1262,7 @@
+         Some(Ac::NoQm) => {
+             let ac_dq: c_uint = dq_tbl[1].get() as c_uint;
+             loop {
+-                let sign = rav1d_msac_decode_bool_equi(&mut ts_c.msac) as c_int;
++                let sign = rav1d_msac_decode_sign(&mut ts_c.msac, None, rc.into()) as c_int;
+                 if dbg {
+                     println!("Post-sign[{}={}]: r={}", rc, sign, ts_c.msac.rng);
+                 }
+@@ -1245,6 +1307,11 @@
+         None => {}
+     }
+ 
++    ts_c.msac.with_coder(|coder| {
++        coder.close_filled(|at| cf.get(at as u16) >> depth_shift);
++        coder.enter(Stage::Modes);
++    });
++
+     // context
+     *res_ctx = (cmp::min(cul_level, 63) | dc_sign_level) as u8;
+ 
+@@ -2294,6 +2361,7 @@
+                             let mut cf_ctx = 0;
+                             let a_start = (bx4 + x) as usize;
+                             let l_start = (by4 + y) as usize;
++                            packed::observe::<BD>(f, t, b, ts_c.as_deref_mut(), 0, t_dim, y_dst);
+                             eob = decode_coefs::<BD>(
+                                 f,
+                                 t.ts,
+@@ -2668,6 +2736,15 @@
+                                 let a_ccoef = &f.a[t.a].ccoef[pl];
+                                 let l_start = (cby4 + y) as usize;
+                                 let l_ccoef = &t.l.ccoef[pl];
++                                packed::observe::<BD>(
++                                    f,
++                                    t,
++                                    b,
++                                    ts_c.as_deref_mut(),
++                                    1 + pl,
++                                    uv_t_dim,
++                                    uv_dst,
++                                );
+                                 eob = decode_coefs::<BD>(
+                                     f,
+                                     t.ts,
